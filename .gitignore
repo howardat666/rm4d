@@ -54,3 +54,10 @@ coverage.xml
 
 # Sphinx documentation
 docs/_build/
+
+# TCP2base generated data and local artifacts
+py2/output/
+py2/results/
+*.pkl
+*.npz
+*.json

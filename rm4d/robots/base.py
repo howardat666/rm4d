@@ -165,10 +165,13 @@ class RobotBase(ABC):
 
     def in_collision(self):
         """
-        Determines whether the robot is in either self-collision or collision with plane.
+        Determines whether the robot is in self-collision.
+
+        The offline reachability sampler intentionally does not treat the
+        simulator ground plane as an obstacle.
         :return: bool, True, if the robot is in collision
         """
-        return self.in_self_collision() or self.in_collision_with_plane()
+        return self.in_self_collision()
 
     def get_random_joint_config(self, prevent_collisions=True, rng=None):
         """

@@ -40,6 +40,9 @@ def plot_accuracy():
         ls = iter(line_styles)
         for map_key in maps:
             fn = os.path.join(experiments[robot][map_key], accuracy_fn)
+            if not os.path.exists(fn):
+                print(f"Warning: {fn} not found, skipping...")
+                continue
             d = np.load(fn, allow_pickle=True)
             # sample_points, accuracy, precision, recall, fpr
             accuracy = d[1]
@@ -82,6 +85,9 @@ def plot_franka_limited_accuracy():
     ls = iter(line_styles)
     for robot in robots:
         fn = os.path.join(franka_limited_exp[robot], accuracy_fn)
+        if not os.path.exists(fn):
+            print(f"Warning: {fn} not found, skipping...")
+            continue
         d = np.load(fn, allow_pickle=True)
         # sample_points, accuracy, precision, recall, fpr
         accuracy = d[1]
@@ -118,6 +124,9 @@ def plot_hit_stats():
         ls = iter(line_styles)
         for map_key in maps:
             fn = os.path.join(experiments[robot][map_key], hit_stats_fn)
+            if not os.path.exists(fn):
+                print(f"Warning: {fn} not found, skipping...")
+                continue
             d = np.load(fn, allow_pickle=True)
             num_samples = d[0]
             num_hits = d[1]

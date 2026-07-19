@@ -1,9 +1,39 @@
 # rm4d
 
 This is the implementation of the paper "RM4D: A Combined Reachability and Inverse Reachability Map for Common 6-/7-axis Robot Arms by Dimensionality Reduction to 4D",
-which has been presented at ICRA 2025. 
+which has been presented at ICRA 2025.
 A preprint is available on [arxiv](https://arxiv.org/abs/2410.06968).
 Please also check out our [project webpage](https://mrudorfer.github.io/rm4d).
+
+## TCP2base mobile-base pose planning
+
+This fork extends RM4D with an obstacle-aware inverse reachability pipeline for
+planning a mobile manipulator base pose `(x, y, yaw)` for a sequence of desired
+TCP poses. The original RM4D package remains available under `rm4d/`; the new
+offline and online pipeline is implemented under `py2/`.
+
+The extension provides:
+
+- arm-only half-plane iDRM sampling and compact offline packages;
+- online reconstruction of mobile-base position and yaw using the first-joint
+  rotational symmetry, while respecting the actual Franka joint limits;
+- a fixed arm-to-mobile-base transform and collision checks for an offset,
+  non-axisymmetric mobile platform;
+- multi-step sparse Viterbi planning followed by exact FK/IK verification; and
+- diagnostic plots for query filtering, grid scores, and feasible yaw sectors.
+
+The offline sampler ignores the global ground plane and checks robot
+self-collision. Obstacles and the mobile platform footprint are handled in the
+online stage. Generated `.pkl`, `.npz`, `.json`, and visualization outputs are
+local artifacts and are not versioned.
+
+See [`py2/README.md`](py2/README.md) for the coordinate frames, assumptions,
+configuration, and detailed pipeline. The main entry points are:
+
+```bash
+python py2/run_offline.py
+python py2/run_online.py
+```
 
 ## Abstract
 
@@ -23,7 +53,7 @@ Using RM4D as forward map, we can visualize the reachable workspace:
 
 <img src="media/forward_map.gif" width="400" alt="RM4D as forward map"/>
 
-Using RM4D as inverse map, we can visualize suitable base positions. 
+Using RM4D as inverse map, we can visualize suitable base positions.
 E.g. for a given end-effector position (aggregated over all possible orientations),
 or for a particular pose with orientation.
 
