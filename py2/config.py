@@ -137,10 +137,11 @@ UPRIGHT_THRESHOLD = np.cos(np.deg2rad(UPRIGHT_TOLERANCE_DEG))
 # === ik2 直接 IK 求解参数 ===
 # 直接 IK 在世界系地面 (x, y) 网格上扫描底座候选，与 py2 半平面 X_RANGE/Z_RANGE
 # （TCP 局部坐标系）语义不同，故单独定义。
-IK_X_RANGE = [-1.2, 1.2]      # 地面 X 扫描范围 (m)
-IK_Y_RANGE = [-1.2, 1.2]      # 地面 Y 扫描范围 (m)
-IK_GRID_RES = 0.15            # 地面网格分辨率 (m)，直接 IK 逐点求解，粗于离线体素
-IK_YAW_STEP_DEG = 30          # 底座 yaw(twist) 扫描步长 (度)
+# 采样分辨率与 py2 离线 iDRM 对齐：VOXEL_RES=0.03m、TWIST_STEP=5°，
+# 即"图6 的网格/yaw 分辨率就按多少采"。注意直接 IK 每点是真算 IK+碰撞，
+# 密度对齐后单步点数约 48 万，全 6 步耗时可达小时级，请按需运行。
+IK_GRID_RES = 0.03            # 地面网格分辨率 (m)，与 py2 VOXEL_RES 一致
+IK_YAW_STEP_DEG = 5           # 底座 yaw(twist) 扫描步长 (度)，与 py2 TWIST_STEP 一致
 IK_YAW_PERIOD_DEG = 360       # 底座 yaw 扫描周期 (度)
 # 圆采样半径 = range_radius + 挂载水平偏移 + 此余量 (m)
 IK_REACH_MARGIN = 0.15
