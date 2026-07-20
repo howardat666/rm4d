@@ -12,7 +12,7 @@ ik2/direct_ik.py — 直接 IK 候选生成（多进程并行版）
       底座高度 Z≈0 / 直立约束）。
   5. 打分：manipulability。
 
-并行：每个底座候选作为一个独立任务，投递到 multiprocessing.Pool，每个 worker
+并行：每个底座候选作为一个独立任务，投递到动态工作队列多进程池，每个 worker
 持有独立的 Simulator/BulletClient（避免 PyBullet Client ID 冲突），与 py2 离线
 sampler 的 worker 模式一致。主进程汇总通过的候选，输出与 py2 step_data_raw 同构。
 """
@@ -54,20 +54,20 @@ def _joints_within_limits(q, lower, upper):
 
 
 # =====================================================================================
-# Worker 资源（thread-local：每个线程持有独立的 BulletClient + Franka）
+# Worker 资源（thread-local：每个线程/进程持有独立的 BulletClient + Franka）
 # 说明：沙箱无 /dev/shm，multiprocessing.Pool 的信号量无法创建；而 PyBullet DIRECT
 # 模式支持同进程内多个独立 BulletClient 实例（每个 p.connect(p.DIRECT) 隔离），
-# 故用线程池并行，每个线程惰性创建自己的 client 与 robot。
+# 故用 fork 进程并行，每个进程单线程惰性创建自己的 client 与 robot。
 # =====================================================================================
 import threading
 _thread_local = threading.local()
 
 
 def _get_thread_resources(config, obstacles):
-    """返回当前线程独占的 (robot, bc, obs_ids)，首次调用时创建。
+    """返回当前线程/进程独占的 (robot, bc, obs_ids)，首次调用时创建。
 
-    每个线程创建独立的 BulletClient(DIRECT) 实例，PyBullet 不同 client 间状态隔离，
-    可安全线程并行（沙箱无 /dev/shm，故不用 multiprocessing.Pool）。
+    每个线程/进程创建独立的 BulletClient(DIRECT) 实例，PyBullet 不同 client 间状态隔离，
+    可安全并行（沙箱无 /dev/shm，故不用 multiprocessing.Pool）。
     """
     res = getattr(_thread_local, 'res', None)
     if res is not None:
@@ -236,51 +236,76 @@ def _solve_one(robot, bc, obs_ids, config, obstacles, x, y, yaw_deg, tcp_pose):
     }
 
 
-def _fork_worker(chunk, config, obstacles, conn):
-    """fork 出的子进程：独立 PyBullet client，处理 chunk 内的任务。
+# =====================================================================================
+# 动态工作队列并行执行（真正的 CPU 并行，负载均衡）
+# =====================================================================================
 
-    conn 为主进程持有的读端对应的写端（multiprocessing.Pipe，基于 fd，不依赖 /dev/shm）。
-    """
+def _worker_loop(task_queue, result_queue, config, obstacles):
+    """Worker 进程主循环：从队列取任务，处理后放入结果队列。"""
     try:
         robot, bc, obs_ids = _make_resources(config, obstacles)
-        out = []
-        for (x, y, yaw_deg, tcp_pose) in chunk:
+        while True:
+            task = task_queue.get()
+            if task is None:  # 哨兵值：退出
+                break
+            x, y, yaw_deg, tcp_pose = task
             r = _solve_one(robot, bc, obs_ids, config, obstacles, x, y, yaw_deg, tcp_pose)
             if r is not None:
-                out.append(r)
-        conn.send(out)
+                result_queue.put(r)
     except Exception as e:
-        conn.send({'__error__': repr(e)})
+        result_queue.put({'__error__': repr(e)})
     finally:
-        conn.close()
+        result_queue.put(None)  # 标记该 worker 结束
 
 
-def _run_fork_pool(tasks, config, obstacles, n_workers):
-    """手工 fork 进程池：绕开 /dev/shm（multiprocessing.Pool 的信号量依赖它）。"""
+def _run_dynamic_pool(tasks, config, obstacles, n_workers):
+    """
+    动态工作队列进程池：绕开 /dev/shm（multiprocessing.Pool 的信号量依赖它）。
+
+    使用 multiprocessing.Queue（基于 Pipe，fork 后可用）实现任务分发与结果收集，
+    实现真正的动态负载均衡：worker 按完成顺序拉取新任务，避免静态分块导致的
+    核心闲置。
+    """
     import multiprocessing as mp
     ctx = mp.get_context('fork')
+
     n = max(1, min(n_workers, len(tasks)))
-    # 均分任务
-    chunks = [tasks[i::n] for i in range(n)]
-    readers = []
+
+    # 任务队列：主进程放入所有任务 + n 个哨兵
+    task_queue = ctx.Queue()
+    for task in tasks:
+        task_queue.put(task)
+    for _ in range(n):
+        task_queue.put(None)  # 每个 worker 收到一个 None 后退出
+
+    # 结果队列：worker 放入通过的候选
+    result_queue = ctx.Queue()
+
+    # 启动 worker 进程
     procs = []
-    for chunk in chunks:
-        r, w = ctx.Pipe(duplex=False)  # r: 主读, w: 子写
-        p = ctx.Process(target=_fork_worker, args=(chunk, config, obstacles, w))
+    for _ in range(n):
+        p = ctx.Process(target=_worker_loop,
+                        args=(task_queue, result_queue, config, obstacles))
         p.start()
-        w.close()  # 主进程关闭写端
-        readers.append(r)
         procs.append(p)
+
+    # 收集结果：结果队列中包含通过的候选 + n 个 None（worker 结束标记）
     results = []
     errors = []
-    for r in readers:
-        data = r.recv()
-        if isinstance(data, dict) and '__error__' in data:
-            errors.append(data['__error__'])
+    workers_done = 0
+    while workers_done < n:
+        item = result_queue.get()
+        if item is None:
+            workers_done += 1
+        elif isinstance(item, dict) and '__error__' in item:
+            errors.append(item['__error__'])
         else:
-            results.extend(data)
+            results.append(item)
+
+    # 等待所有子进程结束
     for p in procs:
         p.join()
+
     if errors:
         raise RuntimeError("worker errors: " + "; ".join(errors))
     return results
@@ -291,7 +316,7 @@ def solve_tcp_direct_ik(tcp_pose, obstacles, config, robot, sim, obs_ids,
     """
     对单个 TCP 并行直接 IK 求解并过滤，返回候选 dict（与 py2 step_data_raw 同构）。
 
-    并行方式：进程池（手工 fork + Pipe，绕过沙箱缺失的 /dev/shm）。每个 worker
+    并行方式：动态工作队列进程池（fork + Queue，绕过沙箱缺失的 /dev/shm）。每个 worker
     子进程持有独立的 BulletClient(DIRECT) + Franka，与 py2 离线 sampler 的
     多进程模式一致，能真正并行 PyBullet 计算。
 
@@ -332,7 +357,7 @@ def solve_tcp_direct_ik(tcp_pose, obstacles, config, robot, sim, obs_ids,
             if r is not None:
                 results.append(r)
     else:
-        results = _run_fork_pool(tasks, config, obstacles, n_workers)
+        results = _run_dynamic_pool(tasks, config, obstacles, n_workers)
 
     accepted = len(results)
     if accepted == 0:
