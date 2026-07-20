@@ -142,6 +142,8 @@ IK_Y_RANGE = [-1.2, 1.2]      # 地面 Y 扫描范围 (m)
 IK_GRID_RES = 0.15            # 地面网格分辨率 (m)，直接 IK 逐点求解，粗于离线体素
 IK_YAW_STEP_DEG = 30          # 底座 yaw(twist) 扫描步长 (度)
 IK_YAW_PERIOD_DEG = 360       # 底座 yaw 扫描周期 (度)
+# 圆采样半径 = range_radius + 挂载水平偏移 + 此余量 (m)
+IK_REACH_MARGIN = 0.15
 
 # === Viterbi 内存安全参数 ===
 CHUNK_SIZE = 2000           # DP 转移矩阵分块大小
