@@ -144,9 +144,12 @@ def main():
 
     # === 2. 直接 IK 生成候选 ===
     print("\n--- 阶段 2: 直接 IK 候选生成 + 过滤 ---")
+    # 并行 worker 数：默认自动（CPU-1，上限 6），可用 IK_WORKERS 环境变量覆盖
+    n_workers = int(os.environ.get('IK_WORKERS', 0)) or None
     t_query_0 = time.perf_counter()
     step_data_raw = solve_all_tcps(
-        TCP_POSES_CONFIG, OBSTACLES_CONFIG, config, robot, sim, obs_ids)
+        TCP_POSES_CONFIG, OBSTACLES_CONFIG, config, robot, sim, obs_ids,
+        n_workers=n_workers)
     t_query = time.perf_counter() - t_query_0
     if step_data_raw is None:
         return

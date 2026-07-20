@@ -1,23 +1,32 @@
 """
-ik2/direct_ik.py — 直接 IK 候选生成
+ik2/direct_ik.py — 直接 IK 候选生成（多进程并行版）
 
 对每个 TCP：
   1. 以 TCP 为中心、半径 = range_radius + 挂载偏移 + 余量 的圆内，做地面 (x, y)
-     网格 × 底座 yaw(twist) 离散扫描底座候选姿态 T_WB。圆采样替代固定方框，既避免
-     在外围无解区域浪费 IK，又保证 Franka 可达范围内不漏解。
+     网格 × 底座 yaw(twist) 离散扫描底座候选姿态 T_WB。网格分辨率与 py2 的 iDRM
+     对齐 (IK_GRID_RES=0.03m, IK_YAW_STEP_DEG=5°)。
   2. 用固定挂载变换 T_BA 把 Franka arm-base 放到世界 arm-base 位姿 T_WA。
   3. 在该底座下对 TCP 直接做 IK（多 trial），得到关节解。
-  4. 廉价预筛优先：先底盘-障碍物 AABB（纯 numpy），失败直接跳过，省去仿真碰撞检测；
-     再做精确过滤链：关节限位 / FK 位置+姿态误差 / 机械臂自碰撞 /
-     机械臂-障碍物碰撞 / 底座高度(Z≈0) / TCP 倒挂(直立)约束。
-  5. 打分：manipulability（与 py2 字段同构，Viterbi 可复用）。
+  4. 廉价预筛优先：先底盘-障碍物 AABB（纯 numpy），失败直接跳过；再做精确过滤链
+     （关节限位 / FK 位置+姿态误差 / 机械臂自碰撞 / 机械臂-障碍物碰撞 /
+      底座高度 Z≈0 / 直立约束）。
+  5. 打分：manipulability。
 
-输出与 py2/run_online.py 的 step_data_raw 元素完全同构，便于复用后续流水线。
+并行：每个底座候选作为一个独立任务，投递到 multiprocessing.Pool，每个 worker
+持有独立的 Simulator/BulletClient（避免 PyBullet Client ID 冲突），与 py2 离线
+sampler 的 worker 模式一致。主进程汇总通过的候选，输出与 py2 step_data_raw 同构。
 """
+import os
+import sys
+import math
 import numpy as np
 from scipy.spatial.transform import Rotation
 
-# 复用 py2 的公用数学函数（含 mobile_pose_to_arm_pose / mobile_platform_collision_mask）
+# 必须在 import numpy / 创建进程池之前设置，防止 MKL 死锁
+os.environ.setdefault('KMP_DUPLICATE_LIB_OK', 'True')
+os.environ.setdefault('MKL_NUM_THREADS', '1')
+os.environ.setdefault('OMP_NUM_THREADS', '1')
+
 from utils.math_utils import (
     mobile_pose_to_arm_pose,
     get_base_to_arm_tf,
@@ -32,6 +41,8 @@ IK_Z_ANGLE_THRESHOLD = 5.0   # deg
 IK_TRIALS = 12               # 每个底座姿态的 IK 尝试次数
 IK_N_ITER = 150
 IK_RESIDUAL = 1e-4
+# worker 数量硬上限，避免 PyBullet 实例过多 OOM
+IK_MAX_WORKERS = 6
 
 
 def _joints_within_limits(q, lower, upper):
@@ -42,7 +53,83 @@ def _joints_within_limits(q, lower, upper):
             and np.all(q <= upper + 1e-6))
 
 
-def _tcp_centered_disk(config, tcp_pos, robot):
+# =====================================================================================
+# Worker 资源（thread-local：每个线程持有独立的 BulletClient + Franka）
+# 说明：沙箱无 /dev/shm，multiprocessing.Pool 的信号量无法创建；而 PyBullet DIRECT
+# 模式支持同进程内多个独立 BulletClient 实例（每个 p.connect(p.DIRECT) 隔离），
+# 故用线程池并行，每个线程惰性创建自己的 client 与 robot。
+# =====================================================================================
+import threading
+_thread_local = threading.local()
+
+
+def _get_thread_resources(config, obstacles):
+    """返回当前线程独占的 (robot, bc, obs_ids)，首次调用时创建。
+
+    每个线程创建独立的 BulletClient(DIRECT) 实例，PyBullet 不同 client 间状态隔离，
+    可安全线程并行（沙箱无 /dev/shm，故不用 multiprocessing.Pool）。
+    """
+    res = getattr(_thread_local, 'res', None)
+    if res is not None:
+        return res
+    from pybullet_utils import bullet_client
+    from rm4d.robots.franka import Franka
+
+    bc = bullet_client.BulletClient(connection_mode=__import__('pybullet').DIRECT)
+
+    # 最小 Simulator 接口：仅提供 bullet_client（Franka.__init__ 只用它）
+    class _MiniSim:
+        def __init__(self, client):
+            self.bullet_client = client
+            self.plane_id = client.loadURDF("plane.urdf")
+            client.setGravity(0, 0, -9.81)
+
+    sim = _MiniSim(bc)
+    robot = Franka(simulator=sim)
+    # 把地面下移到 -10m，避免干扰（与 py2 sampler 一致）
+    try:
+        bc.resetBasePositionAndOrientation(sim.plane_id, [0, 0, -10.0], [0, 0, 0, 1])
+    except Exception:
+        pass
+    # 重建障碍物 body
+    obs_ids = []
+    for obs in obstacles:
+        if obs.get('type') != 'box':
+            continue
+        min_p = np.array(obs['min'])
+        max_p = np.array(obs['max'])
+        size = max_p - min_p
+        center = ((min_p + max_p) / 2.0).tolist()
+        col = bc.createCollisionShape(bc.GEOM_BOX, halfExtents=size / 2.0)
+        vis = bc.createVisualShape(bc.GEOM_BOX, halfExtents=size / 2.0,
+                                   rgbaColor=[0.8, 0.2, 0.2, 0.8])
+        body_id = bc.createMultiBody(baseMass=0.0, baseCollisionShapeIndex=col,
+                                     baseVisualShapeIndex=vis, basePosition=center)
+        obs_ids.append(body_id)
+    res = (robot, bc, obs_ids)
+    _thread_local.res = res
+    return res
+
+
+def _bodies_in_collision(bc, body1, body2, threshold=-0.001):
+    """两个 body 是否碰撞（与 rm4d Simulator.bodies_in_collision 语义一致）。
+
+    用 bc.getClosestPoints（BulletClient 支持）替代 Simulator 的方法，
+    因为 BulletClient.__getattr__ 只转发 pybullet 模块级属性。
+    """
+    max_distance = 0.1
+    points = bc.getClosestPoints(body1, body2, max_distance)
+    for point in points:
+        if point[8] < threshold:
+            return True
+    return False
+
+
+# fork 子进程内（单线程）用 thread-local 资源函数即可充当进程级资源工厂
+_make_resources = _get_thread_resources
+
+
+def _tcp_centered_disk(config, tcp_pos, range_radius):
     """
     以 TCP 为中心、覆盖 Franka 可达范围的圆内生成 (x, y) 网格。
 
@@ -52,9 +139,8 @@ def _tcp_centered_disk(config, tcp_pos, robot):
     margin = float(getattr(config, 'IK_REACH_MARGIN', 0.15))
     t_ba = get_base_to_arm_tf(config)
     mount_xy = float(np.linalg.norm(t_ba[:2, 3]))
-    radius = float(robot.range_radius) + mount_xy + margin
+    radius = float(range_radius) + mount_xy + margin
 
-    # 以 TCP 为中心铺方网格，再裁剪到圆内
     half = np.ceil(radius / res) * res
     xs = np.arange(tcp_pos[0] - half, tcp_pos[0] + half + res, res)
     ys = np.arange(tcp_pos[1] - half, tcp_pos[1] + half + res, res)
@@ -65,21 +151,12 @@ def _tcp_centered_disk(config, tcp_pos, robot):
     return pts[keep], radius
 
 
-def solve_tcp_direct_ik(tcp_pose, obstacles, config, robot, sim, obs_ids,
-                        verbose=True):
+def _solve_one(robot, bc, obs_ids, config, obstacles, x, y, yaw_deg, tcp_pose):
     """
-    对单个 TCP 直接 IK 求解并过滤，返回候选 dict。
+    资源无关的核心：对单个底座候选求解+过滤。
 
-    :param tcp_pose: [x, y, z, roll, pitch, yaw] (degree)
-    :param obstacles: list of box dict（用于 arm/底盘 碰撞）
-    :param config: py2.config
-    :param robot: rm4d Franka 实例
-    :param sim: rm4d Simulator 实例
-    :param obs_ids: 已加载到仿真中的障碍物 body id 列表
-    :return: dict with keys bases/base_quats/base_yaws/joints/scores/
-             limit_costs/obs_costs/manip（与 step_data_raw 同构）
+    :return: None 表示未通过；否则 dict(base/quat/yaw/joints/manip)
     """
-    bc = sim.bullet_client
     lower = robot.joint_limits[:, 0]
     upper = robot.joint_limits[:, 1]
     home = np.array(robot.home_conf)
@@ -87,125 +164,191 @@ def solve_tcp_direct_ik(tcp_pose, obstacles, config, robot, sim, obs_ids,
     tcp_pos = np.array(tcp_pose[:3], dtype=float)
     base_rot = Rotation.from_euler('xyz', tcp_pose[3:], degrees=True)
     tcp_quat = base_rot.as_quat()
-    # 目标 TCP 的 Z 轴方向（用于姿态误差与倒挂约束）
     tgt_z = base_rot.apply([0, 0, 1])
 
-    base_xy, reach_radius = _tcp_centered_disk(config, tcp_pos, robot)
+    yaw = np.deg2rad(yaw_deg)
+    base_pos = np.array([x, y, 0.0])
+    base_quat = Rotation.from_euler('z', yaw).as_quat()
+
+    # ---- 廉价预筛: 底盘-障碍物碰撞(yaw 感知 AABB, 纯 numpy) ----
+    plat_invalid = mobile_platform_collision_mask(
+        base_pos[None, :], base_quat[None, :], obstacles, config)
+    if bool(plat_invalid[0]):
+        return None
+
+    # ---- 放到 arm-base 世界位姿 T_WA = T_WB * T_BA ----
+    arm_pos, arm_quat = mobile_pose_to_arm_pose(base_pos, base_quat, config)
+    bc.resetBasePositionAndOrientation(robot.robot_id, arm_pos, arm_quat)
+    bc.stepSimulation()
+
+    # ---- 多次 IK 尝试 ----
+    q_sol = None
+    for trial in range(IK_TRIALS):
+        if trial == 0:
+            start_q = home
+        else:
+            start_q = robot.get_random_joint_config(prevent_collisions=False)
+        temp_q = robot._do_inverse_kinematics(
+            tcp_pos, tcp_quat, start_q, home, IK_N_ITER, IK_RESIDUAL)
+        if not _joints_within_limits(temp_q, lower, upper):
+            continue
+        act_pos, act_quat = robot.forward_kinematics(temp_q)
+        pos_diff = np.linalg.norm(np.asarray(act_pos) - tcp_pos)
+        ee_z = Rotation.from_quat(act_quat).apply([0, 0, 1])
+        z_err = np.degrees(np.arccos(np.clip(np.dot(ee_z, tgt_z), -1, 1)))
+        if pos_diff < IK_POS_THRESHOLD and z_err < IK_Z_ANGLE_THRESHOLD:
+            q_sol = temp_q
+            break
+    if q_sol is None:
+        return None
+
+    # ---- 精确过滤链 ----
+    robot.reset_joint_pos(q_sol)
+    bc.performCollisionDetection()
+    if robot.in_self_collision():
+        return None
+
+    arm_hit = False
+    for oid in obs_ids:
+        if _bodies_in_collision(bc, robot.robot_id, oid):
+            arm_hit = True
+            break
+    if arm_hit:
+        return None
+
+    if abs(base_pos[2]) > float(config.BASE_Z_TOLERANCE):
+        return None
+
+    # 直立约束：固定 mount(RPY=0) 下 arm 轴恒竖直，点积恒 1，天然满足
+    upright_dot = float(np.dot([0.0, 0.0, 1.0], [0.0, 0.0, 1.0]))
+    if upright_dot < float(config.UPRIGHT_THRESHOLD):
+        return None
+
+    robot.reset_joint_pos(q_sol)
+    metrics = calculate_metrics(robot, robot.joint_limits)
+
+    return {
+        'base': base_pos.astype(np.float32),
+        'quat': base_quat.astype(np.float32),
+        'yaw': float(yaw),
+        'joints': np.asarray(q_sol, dtype=np.float32),
+        'manip': float(metrics['manip']),
+    }
+
+
+def _fork_worker(chunk, config, obstacles, conn):
+    """fork 出的子进程：独立 PyBullet client，处理 chunk 内的任务。
+
+    conn 为主进程持有的读端对应的写端（multiprocessing.Pipe，基于 fd，不依赖 /dev/shm）。
+    """
+    try:
+        robot, bc, obs_ids = _make_resources(config, obstacles)
+        out = []
+        for (x, y, yaw_deg, tcp_pose) in chunk:
+            r = _solve_one(robot, bc, obs_ids, config, obstacles, x, y, yaw_deg, tcp_pose)
+            if r is not None:
+                out.append(r)
+        conn.send(out)
+    except Exception as e:
+        conn.send({'__error__': repr(e)})
+    finally:
+        conn.close()
+
+
+def _run_fork_pool(tasks, config, obstacles, n_workers):
+    """手工 fork 进程池：绕开 /dev/shm（multiprocessing.Pool 的信号量依赖它）。"""
+    import multiprocessing as mp
+    ctx = mp.get_context('fork')
+    n = max(1, min(n_workers, len(tasks)))
+    # 均分任务
+    chunks = [tasks[i::n] for i in range(n)]
+    readers = []
+    procs = []
+    for chunk in chunks:
+        r, w = ctx.Pipe(duplex=False)  # r: 主读, w: 子写
+        p = ctx.Process(target=_fork_worker, args=(chunk, config, obstacles, w))
+        p.start()
+        w.close()  # 主进程关闭写端
+        readers.append(r)
+        procs.append(p)
+    results = []
+    errors = []
+    for r in readers:
+        data = r.recv()
+        if isinstance(data, dict) and '__error__' in data:
+            errors.append(data['__error__'])
+        else:
+            results.extend(data)
+    for p in procs:
+        p.join()
+    if errors:
+        raise RuntimeError("worker errors: " + "; ".join(errors))
+    return results
+
+
+def solve_tcp_direct_ik(tcp_pose, obstacles, config, robot, sim, obs_ids,
+                        verbose=True, n_workers=None):
+    """
+    对单个 TCP 并行直接 IK 求解并过滤，返回候选 dict（与 py2 step_data_raw 同构）。
+
+    并行方式：进程池（手工 fork + Pipe，绕过沙箱缺失的 /dev/shm）。每个 worker
+    子进程持有独立的 BulletClient(DIRECT) + Franka，与 py2 离线 sampler 的
+    多进程模式一致，能真正并行 PyBullet 计算。
+
+    :param tcp_pose: [x, y, z, roll, pitch, yaw] (degree)
+    :param obstacles: list of box dict
+    :param config: py2.config
+    :param robot/sim/obs_ids: 主进程仿真资源（仅用于获取 range_radius；
+                              实际求解在 worker 独立 client 中进行）
+    :return: dict with keys bases/base_quats/base_yaws/joints/scores/
+             limit_costs/obs_costs/manip
+    """
+    tcp_pos = np.array(tcp_pose[:3], dtype=float)
+    base_xy, reach_radius = _tcp_centered_disk(config, tcp_pos, robot.range_radius)
     twist_step = int(config.IK_YAW_STEP_DEG)
     twist_period = int(config.IK_YAW_PERIOD_DEG)
     yaws_deg = list(range(0, twist_period, twist_step))
 
-    z_tol = float(config.BASE_Z_TOLERANCE)
-    upright_thr = float(config.UPRIGHT_THRESHOLD)
+    total = len(base_xy) * len(yaws_deg)
+    if verbose:
+        print(f"    并行扫描: {total} 个底座姿态 (reach R={reach_radius:.2f}m), "
+              f"workers={n_workers or 'auto'}", flush=True)
 
-    vb_list, vq_list, vy_list, qj_list = [], [], [], []
-    manip_list = []
-    total = 0
-    accepted = 0
+    tasks = [
+        (float(x), float(y), int(yaw_deg), list(map(float, tcp_pose)))
+        for (x, y) in base_xy
+        for yaw_deg in yaws_deg
+    ]
 
-    for (x, y) in base_xy:
-        for yaw_deg in yaws_deg:
-            total += 1
-            if verbose and total % 200 == 0:
-                print(f"    [progress] {total} 扫描, 已接受 {accepted}", flush=True)
-            yaw = np.deg2rad(yaw_deg)
-            base_pos = np.array([x, y, 0.0])
-            base_quat = Rotation.from_euler('z', yaw).as_quat()
+    if n_workers is None:
+        n_workers = min(IK_MAX_WORKERS, max(1, os.cpu_count() or 1))
 
-            # ---- 廉价预筛 1: 底盘-障碍物碰撞(yaw 感知 AABB, 纯 numpy) ----
-            # 失败直接跳过，省去把机器人放进仿真并做精确碰撞检测的开销。
-            plat_invalid = mobile_platform_collision_mask(
-                base_pos[None, :], base_quat[None, :], obstacles, config)
-            if bool(plat_invalid[0]):
-                continue
+    results = []
+    if n_workers <= 1 or total < 500:
+        # 串行回退（小任务/单核）：复用主进程资源
+        for (x, y, yaw_deg, tp) in tasks:
+            r = _solve_one(robot, sim.bullet_client, obs_ids, config, obstacles,
+                           x, y, yaw_deg, tp)
+            if r is not None:
+                results.append(r)
+    else:
+        results = _run_fork_pool(tasks, config, obstacles, n_workers)
 
-            # ---- 把 arm-base 放到世界位姿 T_WA = T_WB * T_BA ----
-            arm_pos, arm_quat = mobile_pose_to_arm_pose(base_pos, base_quat, config)
-            bc.resetBasePositionAndOrientation(robot.robot_id, arm_pos, arm_quat)
-            bc.stepSimulation()
-
-            # ---- 多次 IK 尝试 ----
-            q_sol = None
-            sol_pos = None
-            sol_quat = None
-            for trial in range(IK_TRIALS):
-                if trial == 0:
-                    start_q = home
-                else:
-                    start_q = robot.get_random_joint_config(prevent_collisions=False)
-                temp_q = robot._do_inverse_kinematics(
-                    tcp_pos, tcp_quat, start_q, home, IK_N_ITER, IK_RESIDUAL)
-                if not _joints_within_limits(temp_q, lower, upper):
-                    continue
-                act_pos, act_quat = robot.forward_kinematics(temp_q)
-                pos_diff = np.linalg.norm(np.asarray(act_pos) - tcp_pos)
-                ee_z = Rotation.from_quat(act_quat).apply([0, 0, 1])
-                z_err = np.degrees(np.arccos(np.clip(np.dot(ee_z, tgt_z), -1, 1)))
-                if pos_diff < IK_POS_THRESHOLD and z_err < IK_Z_ANGLE_THRESHOLD:
-                    q_sol = temp_q
-                    sol_pos = np.asarray(act_pos)
-                    sol_quat = act_quat
-                    break
-
-            if q_sol is None:
-                continue
-
-            # ---- 精确过滤链 ----
-            # 3. 机械臂自碰撞
-            robot.reset_joint_pos(q_sol)
-            bc.performCollisionDetection()
-            if robot.in_self_collision():
-                continue
-
-            # 4. 机械臂-障碍物碰撞
-            arm_hit = False
-            for oid in obs_ids:
-                if sim.bodies_in_collision(robot.robot_id, oid):
-                    arm_hit = True
-                    break
-            if arm_hit:
-                continue
-
-            # 5. 底座高度约束（Z≈0，地面放置）
-            if abs(base_pos[2]) > z_tol:
-                continue
-
-            # 6. 直立约束：Franka 通过固定 mount(RPY=0) 装在底盘上，arm-base 的 Z 轴
-            #    恒为竖直方向，与世界 Z 的点积恒为 1，故该约束在固定 mount + 地面放置
-            #    下天然满足（对应 py2 iDRM 离线采样时 arm 杆需竖直的 upright 过滤语义）。
-            #    保留该层以对齐 py2 漏斗结构；若未来 mount 含非零 pitch/roll，应改为
-            #    检查实际 arm 轴方向与 world_z 的点积。
-            upright_dot = float(np.dot([0.0, 0.0, 1.0], [0.0, 0.0, 1.0]))
-            if upright_dot < upright_thr:
-                continue
-
-            accepted += 1
-            vb_list.append(base_pos)
-            vq_list.append(base_quat)
-            vy_list.append(yaw)
-            qj_list.append(np.asarray(q_sol, dtype=float))
-
-            # ---- 打分：operation 度（复用 IK 成功的关节解，避免重复 FK）----
-            robot.reset_joint_pos(q_sol)
-            metrics = calculate_metrics(robot, robot.joint_limits)
-            manip_list.append(metrics['manip'])
-
-    if not vb_list:
+    accepted = len(results)
+    if accepted == 0:
         if verbose:
             print(f"    (无候选) 扫描 {total} 个底座姿态 (reach R={reach_radius:.2f}m)，0 通过过滤")
         return None
 
-    bases = np.array(vb_list)
-    base_quats = np.array(vq_list)
-    base_yaws = np.array(vy_list)
-    joints = np.vstack(qj_list)
-    manip = np.array(manip_list, dtype=float)
+    bases = np.array([r['base'] for r in results])
+    base_quats = np.array([r['quat'] for r in results])
+    base_yaws = np.array([r['yaw'] for r in results])
+    joints = np.array([r['joints'] for r in results])
+    manip = np.array([r['manip'] for r in results], dtype=float)
 
-    # 归一化操作度作为 score（与 py2 单步内部同构）
     m_max = max(manip.max(), 1e-8)
     scores = manip / m_max
 
-    # 复用 py2 的 advanced cost（限位代价 + 避障代价）
     from online.planner import compute_advanced_costs
     limit_costs, obs_costs = compute_advanced_costs(bases, joints, obstacles, config)
 
@@ -225,14 +368,16 @@ def solve_tcp_direct_ik(tcp_pose, obstacles, config, robot, sim, obs_ids,
     }
 
 
-def solve_all_tcps(tcp_poses, obstacles, config, robot, sim, obs_ids):
+def solve_all_tcps(tcp_poses, obstacles, config, robot, sim, obs_ids,
+                   n_workers=None):
     """
     对一组 TCP 批量生成候选，返回 step_data_raw（与 py2 同构的 list）。
     """
     step_data_raw = []
     for i, tcp in enumerate(tcp_poses):
         print(f"  [Direct IK] Step {i}: TCP={tcp}")
-        cand = solve_tcp_direct_ik(tcp, obstacles, config, robot, sim, obs_ids)
+        cand = solve_tcp_direct_ik(tcp, obstacles, config, robot, sim, obs_ids,
+                                   n_workers=n_workers)
         if cand is None:
             print(f"  ❌ Step {i}: 无候选点（所有底座姿态均被过滤）!")
             return None
