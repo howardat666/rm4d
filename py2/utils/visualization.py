@@ -158,7 +158,7 @@ def plot_viterbi_result(best_path, step_data, tcp_poses, obstacles,
 
     # 合并组标注
     if groups:
-        merge_cmap = cm.get_cmap('Set1')
+        merge_cmap = plt.get_cmap('Set1')
         for gi, g in enumerate(groups):
             if len(g['steps']) > 1:
                 a = g['anchor']
@@ -213,7 +213,7 @@ def plot_global_grid_map(grid_step_data, grid_info, tcp_poses, obstacles,
     _draw_obstacles(ax, obstacles)
 
     max_count = max(xy_step_count.values()) if xy_step_count else 1
-    cmap_grid = cm.get_cmap('YlOrRd')
+    cmap_grid = plt.get_cmap('YlOrRd')
     count_norm = Normalize(vmin=1, vmax=max_count)
 
     # 绘制所有格子方块
@@ -244,7 +244,7 @@ def plot_global_grid_map(grid_step_data, grid_info, tcp_poses, obstacles,
 
     # 合并组标注
     if groups:
-        merge_cmap = cm.get_cmap('Set1')
+        merge_cmap = plt.get_cmap('Set1')
         for gi, g in enumerate(groups):
             if len(g['steps']) > 1:
                 a = g['anchor']
